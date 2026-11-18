@@ -2608,7 +2608,10 @@ def run_tests(
 
         # This is used later to constrain memory per proc on the GPU. On ROCm
         # the number of procs is the number of GPUs, so we don't need to do this.
-        memory_processes = options.pytest_xdist_workers or NUM_PROCS
+        # Honor a larger NUM_PARALLEL_PROCS from an outer scheduler (e.g. ramjet)
+        # that runs several run_test.py instances concurrently on the same GPU.
+        outer_procs = int(os.environ.get("NUM_PARALLEL_PROCS", "0") or 0)
+        memory_processes = max(options.pytest_xdist_workers or NUM_PROCS, outer_procs)
         os.environ["NUM_PARALLEL_PROCS"] = str(
             1 if torch.version.hip else memory_processes
         )
