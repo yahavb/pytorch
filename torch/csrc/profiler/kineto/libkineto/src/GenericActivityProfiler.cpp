@@ -678,9 +678,9 @@ void GenericActivityProfiler::stopTraceInternal(
 void GenericActivityProfiler::resetInternal() {
   acceptCpuTraces_ = false;
   resetTraceData();
-  if (shouldTraceGpu()) {
-    releaseGpuTracing();
-  }
+  // Not gated on shouldTraceGpu(): config_ may have changed since the trace
+  // acquired, for example when a CPU-only trace preempts a GPU trace.
+  releaseGpuTracing();
 }
 
 void GenericActivityProfiler::finalizeTrace(

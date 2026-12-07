@@ -129,7 +129,7 @@ TEST_F(GenericActivityProfilerTeardownTest, FailedAcquireSkipsGpuForOneTrace) {
   profiler.events.clear();
 
   profiler.reset();
-  EXPECT_TRUE(profiler.events.empty());
+  EXPECT_EQ(profiler.events, (std::vector<std::string>{"release"}));
 
   profiler.busy = false;
   profiler.events.clear();

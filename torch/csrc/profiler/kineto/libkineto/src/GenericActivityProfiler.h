@@ -310,8 +310,8 @@ class GenericActivityProfiler {
   virtual bool acquireGpuTracing() {
     return true;
   }
-  // Gives the device tracing library back at the end of a trace. Call it
-  // for each trace whose acquireGpuTracing() returned true.
+  // Gives the device tracing library back at the end of a trace. Safe to
+  // call for a trace that never acquired, or whose acquire returned false.
   virtual void releaseGpuTracing() {}
   virtual void setMaxGpuBufferSize([[maybe_unused]] int64_t size) {}
   virtual void enableGpuTracing() {}
