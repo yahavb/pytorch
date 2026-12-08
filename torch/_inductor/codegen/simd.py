@@ -5840,13 +5840,10 @@ class SIMDScheduling(BaseScheduling):
                 kernel.must_keep_buffers.update(must_keep_buffers)
             return kernel
 
-        plan = (
-            None
-            if only_gen_src_code
-            else self._dual_index_dtype_plan([node_info.features])
-        )
-        if plan is None:
-            kernel = create()
+        plan = self._dual_index_dtype_plan([node_info.features])
+        if plan is None or only_gen_src_code:
+            # Benchmark code is only the int32 version (see generate_combo_kernel_code).
+            kernel = create(None if plan is None else torch.int32)
             self.process_kernel(kernel, node_info.node_schedule, only_gen_src_code)
             with V.set_kernel_handler(kernel):
                 return [kernel.codegen_kernel()], kernel
@@ -6176,14 +6173,17 @@ class SIMDScheduling(BaseScheduling):
         mixed_sizes: bool,
         per_subkernel_blocks: bool,
         only_gen_src_code: bool,
+        index_dtypes: list[torch.dtype | None] | None = None,
     ) -> Any:
-        """Build a ComboKernel and its sub-kernels from a list of partition nodes."""
+        """Build a ComboKernel and its sub-kernels from a list of partition nodes;
+        index_dtypes as in _create_combo_kernel."""
         kernel = self._create_combo_kernel(
             fusion_pns,
             node_schedule_map,
             enable_autotune,
             mixed_sizes,
             per_subkernel_blocks,
+            index_dtypes=index_dtypes,
         )
         for sub_kernel, pn in zip(kernel.sub_kernels, fusion_pns, strict=True):
             self._apply_kernel_graph_effects(
@@ -6525,11 +6525,12 @@ class SIMDScheduling(BaseScheduling):
                     fusion_pns = list(node_group)
 
                 plan = None
-                if len(fusion_pns) >= 2 and not only_gen_src_code:
+                index_dtypes = None
+                if len(fusion_pns) >= 2:
                     if not per_subkernel_blocks:
                         features = [node_schedule_map[pn].features for pn in fusion_pns]
                         plan = self._dual_index_dtype_plan(features)
-                    elif config.dual_index_dtype_kernels:
+                    elif config.dual_index_dtype_kernels and not only_gen_src_code:
                         # TODO: support it. Both of its paths pick each sub-kernel's
                         # blocks from the example's sizes: the no-bench path could pick
                         # them again under the int64 hints, but compile-time autotuning
@@ -6538,6 +6539,12 @@ class SIMDScheduling(BaseScheduling):
                             "dual_index_dtype_kernels: single kernel for "
                             "combo_kernel_per_subkernel_blocks"
                         )
+                if plan is not None and only_gen_src_code:
+                    # Benchmark code only: build the int32 version, the one the
+                    # example's sizes launch, without the int32 guard that choosing
+                    # the index dtype from the sizes would install.
+                    index_dtypes = [torch.int32 if u else None for u in plan.unknown]
+                    plan = None
                 if plan is not None:
                     src_codes, kernel = self._build_dual_combo_kernel(
                         fusion_pns,
@@ -6557,6 +6564,7 @@ class SIMDScheduling(BaseScheduling):
                         mixed_sizes=mixed_sizes,
                         per_subkernel_blocks=per_subkernel_blocks,
                         only_gen_src_code=only_gen_src_code,
+                        index_dtypes=index_dtypes,
                     )
 
                     if no_bench_mode and fusion_configs:
@@ -7544,6 +7552,10 @@ class SIMDScheduling(BaseScheduling):
             kernel_kwargs: dict[str, Any] = {}
             if features.indexing_node_schedule is not features.node_schedule:
                 kernel_kwargs["override_cooperative_reduction"] = False
+            if self._dual_index_dtype_plan([features]) is not None:
+                # Benchmark and debug code only: deriving the index dtype from the
+                # sizes would install the int32 guard that dual kernels avoid.
+                kernel_kwargs["override_index_dtype"] = torch.int32
             self.kernel_type.apply_feature_required_overrides(features, kernel_kwargs)
             apply_grid_split_kernel_kwargs(features, kernel_kwargs)
             kernel = self.kernel_type(
