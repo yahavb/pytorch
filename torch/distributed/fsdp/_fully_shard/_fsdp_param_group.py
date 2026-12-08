@@ -327,6 +327,9 @@ class FSDPParamGroup:
         # - CUDA events for stream synchronization
         # Holds the all-gather output buffer, sync objects, and metadata
         self._all_gather_result: AllGatherResult | None = None
+        # The all-gather comm's parameter-major output, which the unsharded
+        # parameters view (see AllGather)
+        self._parameter_major_output: torch.Tensor | None = None
         # Holds the reduce-scatter/all-reduce view-out CUDA event that marks the end of
         # the group's post-backward (e.g. reduce-scatter, all-reduce and div), which
         # should be waited on at the end of backward
@@ -514,7 +517,32 @@ class FSDPParamGroup:
                 *self.comm_ctx.get_all_gather_streams(async_op, self._training_state),
                 self.device,
                 self._all_gather_comm,
+                self._get_parameter_major_output(),
             )
+
+    def _get_parameter_major_output(self) -> torch.Tensor | None:
+        if self._parameter_major_output is not None:
+            return self._parameter_major_output
+        comm, params = self._all_gather_comm, self.fsdp_params
+        if not comm.supports_parameter_major_output or self._use_post_forward_mesh:
+            return None
+        # Parameters can view the output only where the collective writes their
+        # unsharded data: plain Shard(0) of one dtype (mixed dtypes pack as uint8)
+        dtypes = {p.param_dtype or p.orig_dtype for p in params}
+        if len(dtypes) != 1 or any(p.fsdp_placement.dim != 0 for p in params):
+            return None
+        if any(hasattr(p._sharded_local_tensor, "fsdp_pre_all_gather") for p in params):
+            return None
+        (dtype,) = dtypes
+        world_size = self._all_gather_process_group.size()
+        numels = [p._sharded_param_data.numel() * world_size for p in params]
+        # Allocated on the current stream, where the unsharded parameters are read
+        output = comm.allocate((sum(numels),), dtype=dtype, device=self.device)
+        for fsdp_param, view in zip(params, torch.split(output, numels)):
+            fsdp_param.all_gather_outputs = [view]
+            fsdp_param.all_gather_outputs_owned_by_comm = True
+        self._parameter_major_output = output
+        return output
 
     @_disable_functorch_if_active
     def wait_for_unshard(self):
@@ -580,6 +608,9 @@ class FSDPParamGroup:
                             tensor = tensor.view(torch.uint8)
                         tensor.copy_(all_gather_input)
 
+        elif self._parameter_major_output is not None:
+            # The collective wrote the unsharded parameters
+            _wait_all_gather(self._all_gather_result)
         else:
             with record_function(self._with_fqn("FSDP::all_gather_copy_out")):
                 foreach_all_gather_copy_out(
@@ -632,6 +663,9 @@ class FSDPParamGroup:
         if self._all_gather_result is not None:
             _wait_all_gather(self._all_gather_result)
             self._all_gather_result = None
+            if self.is_sharded:
+                # No parameter reads what the dropped all-gather wrote
+                self._release_parameter_major_output()
         if self._post_reduce_event is not None:
             current_stream.wait_event(self._post_reduce_event)
             self._post_reduce_event = None
@@ -928,6 +962,8 @@ class FSDPParamGroup:
             # then we wait here and clear the unshard
             _wait_all_gather(self._all_gather_result)
             self._all_gather_result = None
+            if self.is_sharded:
+                self._release_parameter_major_output()
         self._post_forward_indices.clear()
 
     def _get_partial_reduce_grad(self, param: FSDPParam) -> torch.Tensor | None:
@@ -1143,7 +1179,14 @@ class FSDPParamGroup:
                 self._all_gather_result = None
             for fsdp_param in self.fsdp_params:
                 fsdp_param.to_sharded()
+            self._release_parameter_major_output()
             self._sharded_state = ShardedState.SHARDED
+
+    def _release_parameter_major_output(self) -> None:
+        if self._parameter_major_output is not None and not any(
+            fsdp_param.keep_unsharded_storage for fsdp_param in self.fsdp_params
+        ):
+            self._all_gather_comm.release_output(self._parameter_major_output)
 
     def _to_sharded_post_forward(self):
         if not self.is_sharded_post_forward:

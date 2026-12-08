@@ -4272,5 +4272,254 @@ class TestFullyShardReduceOpWorldSize1(FSDPTestContinuous):
         self.assertEqual(all_reduce_op, ReduceOp.SUM)
 
 
+class _GroupedPerParameterAllGather(AllGather):
+    """Gathers each input with its own all_gather_into_tensor, coalesced into one
+    group, into its slice of the output, which makes the output parameter-major."""
+
+    supports_parameter_major_output = True
+
+    def __init__(self) -> None:
+        self.num_parameter_major_calls = 0
+        self.num_releases = 0
+
+    def allocate(self, size, *, dtype, device):
+        return torch.empty(*size, dtype=dtype, device=device)
+
+    def __call__(
+        self,
+        output_tensor,
+        input_tensor,
+        group,
+        async_op=False,
+        *,
+        input_split_sizes=None,
+    ):
+        if input_split_sizes is None:
+            return dist.all_gather_into_tensor(
+                output_tensor, input_tensor, group=group, async_op=async_op
+            )
+        self.num_parameter_major_calls += 1
+        world_size = group.size()
+        outputs = torch.split(
+            output_tensor, [n * world_size for n in input_split_sizes]
+        )
+        inputs = torch.split(input_tensor, input_split_sizes)
+        work = group.allgather_into_tensor_coalesced(list(outputs), list(inputs))
+        if async_op:
+            return work
+        work.wait()
+        return None
+
+    def release_output(self, output_tensor):
+        self.num_releases += 1
+
+
+class _OutputSlots:
+    """Output slots shared by FSDP groups that are never unsharded at the same
+    time, like MORI's registered output pool. A group leases its slot from its
+    all-gather until ``release_output``, and the next all-gather into the slot
+    waits for the previous holder's last use."""
+
+    def __init__(self, num_slots: int) -> None:
+        self.tensors: list[torch.Tensor | None] = [None] * num_slots
+        self.holders: list[object | None] = [None] * num_slots
+        self.last_uses: list[torch.Event | None] = [None] * num_slots
+
+
+class _SlotAllGather(_GroupedPerParameterAllGather):
+    def __init__(self, slots: _OutputSlots, index: int) -> None:
+        super().__init__()
+        self.slots = slots
+        self.index = index
+
+    def allocate(self, size, *, dtype, device):
+        tensors, i = self.slots.tensors, self.index
+        if tensors[i] is None:
+            tensors[i] = torch.empty(*size, dtype=dtype, device=device)
+        if tensors[i].shape != torch.Size(size):
+            raise AssertionError("groups sharing a slot must have the same size")
+        return tensors[i]
+
+    def __call__(self, *args, input_split_sizes=None, **kwargs):
+        slots, i = self.slots, self.index
+        if input_split_sizes is not None:
+            if slots.holders[i] not in (None, self):
+                raise RuntimeError(f"slot {i} is leased by another group")
+            slots.holders[i] = self
+            if slots.last_uses[i] is not None:
+                torch.accelerator.current_stream().wait_event(slots.last_uses[i])
+        return super().__call__(*args, input_split_sizes=input_split_sizes, **kwargs)
+
+    def release_output(self, output_tensor):
+        super().release_output(output_tensor)
+        slots, i = self.slots, self.index
+        if slots.holders[i] is self:
+            slots.holders[i] = None
+            slots.last_uses[i] = torch.accelerator.current_stream().record_event()
+
+
+class TestFullyShardParameterMajorAllGather(FSDPTestContinuous):
+    @property
+    def world_size(self) -> int:
+        return 2
+
+    def _models(self, shard_dim: int, mp_policy=None, reshard_after_forward=True):
+        torch.manual_seed(42)
+        dim = 13  # uneven across 2 ranks
+        ref_model = nn.Sequential(
+            *[
+                nn.Sequential(nn.Linear(dim, dim), nn.LayerNorm(dim), nn.ReLU())
+                for _ in range(3)
+            ],
+            nn.Linear(dim, 5),
+        ).to(device)
+        model = copy.deepcopy(ref_model)
+        kwargs: dict[str, Any] = {
+            "shard_placement_fn": lambda p: Shard(shard_dim if p.ndim > 1 else 0),
+            "reshard_after_forward": reshard_after_forward,
+        }
+        if mp_policy is not None:
+            kwargs["mp_policy"] = mp_policy
+        for m in (ref_model, model):
+            for block in list(m)[:3]:
+                fully_shard(block, **kwargs)
+            fully_shard(m, **kwargs)
+        return ref_model, model, dim
+
+    def _set_comms(self, model) -> list[_GroupedPerParameterAllGather]:
+        comms = [_GroupedPerParameterAllGather() for _ in range(4)]
+        for module, comm in zip([*list(model)[:3], model], comms):
+            module.set_custom_all_gather(comm)
+        return comms
+
+    def _set_slot_comms(self, model) -> _OutputSlots:
+        # Blocks alternate between two slots; the root, unsharded through all of
+        # forward and backward, gets a third
+        slots = _OutputSlots(3)
+        for i, block in enumerate(list(model)[:3]):
+            block.set_custom_all_gather(_SlotAllGather(slots, i % 2))
+        model.set_custom_all_gather(_SlotAllGather(slots, 2))
+        return slots
+
+    def _assert_parity(self, ref_model, model, dim, num_iters=3, unshard_async=False):
+        ref_optim = torch.optim.SGD(ref_model.parameters(), lr=1e-2)
+        optim = torch.optim.SGD(model.parameters(), lr=1e-2)
+        torch.manual_seed(42 + self.rank)
+        for _ in range(num_iters):
+            inp = torch.randn(4, dim, device=device)
+            losses = []
+            for m, o in ((ref_model, ref_optim), (model, optim)):
+                if unshard_async and m is model:
+                    m.unshard(async_op=True)
+                loss = m(inp).float().pow(2).sum()
+                loss.backward()
+                o.step()
+                o.zero_grad()
+                losses.append(loss.detach())
+            self.assertEqual(losses[0], losses[1], atol=0, rtol=0)
+        for ref_param, param in zip(ref_model.parameters(), model.parameters()):
+            self.assertEqual(
+                ref_param.full_tensor(), param.full_tensor(), atol=0, rtol=0
+            )
+
+    @skip_if_lt_x_gpu(2)
+    @parametrize("shard_dim", [0, 1])
+    @parametrize("reshard_after_forward", [True, False])
+    @parametrize("mixed_precision", [False, True])
+    def test_parity(self, shard_dim, reshard_after_forward, mixed_precision):
+        mp_policy = (
+            MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
+            if mixed_precision
+            else None
+        )
+        ref_model, model, dim = self._models(
+            shard_dim, mp_policy, reshard_after_forward
+        )
+        comms = self._set_comms(model)
+        self._assert_parity(ref_model, model, dim)
+        for module in [*list(model)[:3], model]:
+            group = fully_shard.state(module)._fsdp_param_group
+            output = group._parameter_major_output
+            if shard_dim == 1:
+                # Shard(1) weights make the whole group use the rank-major all-gather
+                self.assertIsNone(output)
+                continue
+            for fsdp_param in group.fsdp_params:
+                self.assertEqual(
+                    fsdp_param.unsharded_param.untyped_storage().data_ptr(),
+                    output.untyped_storage().data_ptr(),
+                )
+        num_calls = [c.num_parameter_major_calls for c in comms]
+        num_releases = [c.num_releases for c in comms]
+        if shard_dim == 1:
+            self.assertEqual(num_calls + num_releases, [0] * 8)
+        else:
+            self.assertTrue(all(n > 0 for n in num_calls + num_releases))
+
+    @skip_if_lt_x_gpu(2)
+    def test_explicit_async_unshard(self):
+        ref_model, model, dim = self._models(shard_dim=0)
+        self._set_comms(model)
+        self._assert_parity(ref_model, model, dim, unshard_async=True)
+
+    @skip_if_lt_x_gpu(2)
+    def test_activation_checkpointing(self):
+        ref_model, model, dim = self._models(shard_dim=0)
+        for m in (ref_model, model):
+            for block in list(m)[:3]:
+                checkpoint(block)
+        self._set_comms(model)
+        self._assert_parity(ref_model, model, dim)
+
+    @skip_if_lt_x_gpu(2)
+    @parametrize("mixed_precision", [False, True])
+    @parametrize("checkpoint_blocks", [False, True])
+    def test_shared_output_slots(self, mixed_precision, checkpoint_blocks):
+        mp_policy = (
+            MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
+            if mixed_precision
+            else None
+        )
+        ref_model, model, dim = self._models(shard_dim=0, mp_policy=mp_policy)
+        if checkpoint_blocks:
+            for m in (ref_model, model):
+                for block in list(m)[:3]:
+                    checkpoint(block)
+        slots = self._set_slot_comms(model)
+        self._assert_parity(ref_model, model, dim)
+        # Blocks 0 and 2 view slot 0, through every unshard
+        for module, index in zip([*list(model)[:3], model], (0, 1, 0, 2)):
+            group = fully_shard.state(module)._fsdp_param_group
+            for fsdp_param in group.fsdp_params:
+                self.assertEqual(
+                    fsdp_param.unsharded_param.untyped_storage().data_ptr(),
+                    slots.tensors[index].untyped_storage().data_ptr(),
+                )
+        self.assertEqual(slots.holders, [None] * 3)
+
+    @skip_if_lt_x_gpu(2)
+    def test_overlapping_groups_cannot_share_a_slot(self):
+        # Without resharding after forward, block 0 still holds slot 0 when block 2
+        # all-gathers
+        _, model, dim = self._models(shard_dim=0, reshard_after_forward=False)
+        self._set_slot_comms(model)
+        with self.assertRaisesRegex(RuntimeError, "leased by another group"):
+            model(torch.randn(4, dim, device=device))
+
+    @skip_if_lt_x_gpu(2)
+    def test_dropped_all_gather_releases_output(self):
+        ref_model, model, dim = self._models(shard_dim=0)
+        slots = self._set_slot_comms(model)
+        self._assert_parity(ref_model, model, dim, num_iters=1)
+        # A prefetch that backward never waits for leaves its group sharded
+        model[0].unshard(async_op=True)
+        fully_shard.state(model[0])._fsdp_param_group.finalize_backward()
+        self.assertIsNone(slots.holders[0])
+        self._assert_parity(ref_model, model, dim, num_iters=2)
+
+
+instantiate_parametrized_tests(TestFullyShardParameterMajorAllGather)
+
+
 if __name__ == "__main__":
     run_tests()
