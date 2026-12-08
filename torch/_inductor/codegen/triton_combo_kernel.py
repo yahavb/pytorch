@@ -702,10 +702,17 @@ class ComboKernel(Kernel):
         triton_kernel_cls: type[TritonKernel],
         tiling_scores: dict[str, sympy.Expr] | None = None,
         per_subkernel_blocks: bool = False,
+        override_index_dtype: torch.dtype | None = None,
+        optimization_hint_overrides: dict[sympy.Symbol, int] | None = None,
     ) -> TritonKernel:
         """
         Only allow optimize_mask=True when 1) sequential dispatch is used,
         2) numels except x dimension are the same for each sub kernel.
+
+        override_index_dtype forces the sub-kernel's index dtype instead of choosing
+        it from its sizes, and optimization_hint_overrides replaces the hints it reads
+        while being generated; SIMDScheduling._create_combo_kernel passes both to
+        build the int32 and int64 versions of a dual combo kernel.
         """
         # Flattened dispatch: all dimensions derived from single pid
         if per_subkernel_blocks:
@@ -724,6 +731,8 @@ class ComboKernel(Kernel):
             # foreach kernels don't work with cooperative reductions
             override_cooperative_reduction=False,
             tiling_scores=tiling_scores,
+            override_index_dtype=override_index_dtype,
+            optimization_hint_overrides=optimization_hint_overrides,
         )
         triton_kernel_cls.apply_feature_required_overrides(features, kwargs)
 
