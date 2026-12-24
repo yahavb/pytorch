@@ -80,7 +80,8 @@ class NIXLTransport(Transport):
 
     Backend options accepted by :func:`new_transport` include ``plugin="UCX"``,
     ``agent_name=None``, ``num_threads=0``, ``capture_telemetry=False``,
-    ``backend_options=None``, and ``timeout=30.0``.
+    ``backend_options=None``, ``timeout=30.0``, and
+    ``progress_thread_delay_us=0`` (0 polls continuously; NIXL 1.6+).
     ``backend_options`` maps plugin parameter names to strings and is forwarded
     to NIXL's ``create_backend``. NIXL is an optional dependency, imported only
     when selected. Transfers require registered views; raw tensors are rejected
@@ -116,6 +117,7 @@ class NIXLTransport(Transport):
         capture_telemetry: bool = False,
         backend_options: dict[str, str] | None = None,
         timeout: float = 30.0,
+        progress_thread_delay_us: int = 0,
     ) -> None:
         super().__init__(device)
         if self.device is not None and not _supported(self.device):
@@ -124,6 +126,8 @@ class NIXLTransport(Transport):
             raise ValueError("plugin cannot be empty")
         if num_threads < 0:
             raise ValueError("num_threads must be nonnegative")
+        if progress_thread_delay_us < 0:
+            raise ValueError("progress_thread_delay_us must be nonnegative")
         _validate_timeout(timeout)
         if backend_options and num_threads:
             raise ValueError(
@@ -136,13 +140,22 @@ class NIXLTransport(Transport):
             raise TypeError("backend_options must map strings to strings")
         backend = _load_backend()
         self._plugin = plugin.upper()
+        # Only passed when set: NIXL releases before 1.6 lack the parameter.
+        delay = (
+            {"prog_thread_delay_us": progress_thread_delay_us}
+            if progress_thread_delay_us
+            else {}
+        )
         config = backend.nixl_agent_config(
             backends=[] if backend_options else [self._plugin],
             num_threads=num_threads,
             # Passive endpoints have no Work to poll, so the backend needs
             # background progress to complete peers' one-sided transfers.
+            # With a delay, the thread sleeps that long when no completion is
+            # pending instead of spinning a core.
             enable_prog_thread=True,
             capture_telemetry=capture_telemetry,
+            **delay,
         )
         self._agent = backend.nixl_agent(
             agent_name or f"torch-{uuid.uuid4().hex}", config
